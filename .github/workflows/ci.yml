@@ -55,11 +55,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Chromium Desktop + Mobile + Android WeChat
+          - label: Chromium Desktop
             os: ubuntu-latest
             browser: chromium
-            profile: all
-            artifact: shots-chromium
+            profile: desktop
+            artifact: shots-chromium-desktop
+          - label: Chromium Mobile + Android WeChat
+            os: ubuntu-latest
+            browser: chromium
+            profile: mobile-wechat
+            artifact: shots-chromium-mobile-wechat
           - label: Firefox Desktop
             os: ubuntu-latest
             browser: firefox

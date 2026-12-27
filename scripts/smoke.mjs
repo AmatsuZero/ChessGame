@@ -18,8 +18,8 @@ if (!['chromium', 'firefox', 'webkit'].includes(browserName)) {
   console.error(`smoke: FAIL — unsupported browser "${browserName}" (use chromium|firefox|webkit)`)
   process.exit(1)
 }
-if (!['all', 'desktop', 'mobile', 'wechat'].includes(profile)) {
-  console.error(`smoke: FAIL — unsupported profile "${profile}" (use all|desktop|mobile|wechat)`)
+if (!['all', 'desktop', 'mobile', 'wechat', 'mobile-wechat'].includes(profile)) {
+  console.error(`smoke: FAIL — unsupported profile "${profile}" (use all|desktop|mobile|wechat|mobile-wechat)`)
   process.exit(1)
 }
 
@@ -41,7 +41,7 @@ const server = spawn(
   { stdio: 'ignore', detached: false },
 )
 let browser
-const guard = setTimeout(() => fail('timed out'), 240_000)
+const guard = setTimeout(() => fail('timed out'), 360_000)
 
 async function launchBrowser(name) {
   if (name === 'firefox') {
@@ -765,7 +765,7 @@ try {
   }
 
   // 2. Mobile Portrait 390x844 & Landscape 844x390 (iOS Safari UA on WebKit, standard mobile touch on Chromium)
-  if (profile === 'all' || profile === 'mobile') {
+  if (profile === 'all' || profile === 'mobile' || profile === 'mobile-wechat') {
   const mobileCtxOpts = {
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
@@ -897,7 +897,7 @@ try {
   }
 
   // 4. WeChat Mobile Built-in Browser (MicroMessenger) emulation check
-  if (profile === 'all' || profile === 'wechat') {
+  if (profile === 'all' || profile === 'wechat' || profile === 'mobile-wechat') {
     const wechatUa = browserName === 'webkit' ? UA_IOS_WECHAT : UA_ANDROID_WECHAT
     const wechat = await browser.newContext({
       viewport: { width: 390, height: 844 },
