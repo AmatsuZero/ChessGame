@@ -20,6 +20,7 @@ import {
   getSkillCooldown,
   getViewerPlayer,
   isBotTurnState,
+  isWaitingForOpponentTurn,
   pickBotAction,
   placeStone,
   resolveTurnTimeout,
@@ -54,6 +55,14 @@ export type GameHooks = {
   end(match: MatchState): void
 }
 
+export interface OnlineRoomAdapter {
+  isWaitingForOpponent(): boolean
+  canSendAction(): boolean
+  place(r: number, c: number): void
+  castSkill(skillId: string, target?: Coord): void
+  surrender(): void
+}
+
 /**
  * Playable 3D Skill Gomoku scene controller:
  * - Raycasts mouse/touch taps onto the 15x15 kaya wood board
@@ -82,6 +91,8 @@ export class Game {
   private customBoardConfig: CustomBoardConfig = defaultCustomBoard()
   private customBoardImage: string | null = null
   private previewRuleset: RulesetId = 'classic_skill'
+  private remoteAdapter: OnlineRoomAdapter | null = null
+  private onlineClock: { receivedAt: number; remaining: number; elapsed: number } | null = null
 
   // Pointer orbit / tap disambiguation
   private pointers = new Map<number, { x: number; y: number }>()
@@ -148,6 +159,7 @@ export class Game {
     this.audio.stopVoice()
     this.activeSkillId = null
     this.botTimer = 0
+    this.remoteAdapter = null
     this.match = createMatch(ruleset, matchMode, undefined, options)
     this.previewRuleset = ruleset
     this.match.unranked = tuning.unranked
@@ -169,6 +181,7 @@ export class Game {
     this.audio.stopVoice()
     this.activeSkillId = null
     this.botTimer = 0
+    this.remoteAdapter = null
     this.match = snapshot
     this.previewRuleset = snapshot.ruleset
     this.world.clearMatchVisuals()
@@ -179,6 +192,62 @@ export class Game {
     this.audio.play('reconnect')
     this.hooks.banner(`已恢复对局 · 第 ${snapshot.moveCount} 手`)
     this.hooks.stateChanged(this.match, null)
+  }
+
+  /** Apply an authoritative multiplayer room snapshot & optional action feedback to the 3D tabletop. */
+  syncOnlineRoom(
+    snapshotMatch: MatchState,
+    adapter: OnlineRoomAdapter,
+    opts: {
+      feedback?: ActionFeedback | null
+      animate?: boolean
+      resetScene?: boolean
+      bannerText?: string
+    } = {},
+  ): void {
+    this.remoteAdapter = adapter
+    this.botTimer = 0
+    this.match = { ...snapshotMatch }
+    this.onlineClock = {
+      receivedAt: performance.now(),
+      remaining: snapshotMatch.turnTimeLeft,
+      elapsed: snapshotMatch.elapsed,
+    }
+    this.previewRuleset = snapshotMatch.ruleset
+
+    if (opts.resetScene) {
+      this.fx.clear()
+      clearTimeout(this.delayedWinVoiceTimer)
+      this.audio.stopVoice()
+      this.activeSkillId = null
+      this.world.clearMatchVisuals()
+      this.world.syncFromState(this.match, false)
+      this.cam.reset()
+      this.refreshBoardTheme()
+    }
+
+    if (this.match.phase === 'playing' && (opts.resetScene || this.mode !== 'paused')) {
+      this.mode = 'playing'
+    } else if (this.match.phase !== 'playing' && !opts.feedback) {
+      this.mode = 'ended'
+      this.activeSkillId = null
+      this.world.setHover(null, 1, 'place')
+    }
+
+    if (adapter.isWaitingForOpponent() || isWaitingForOpponentTurn(this.match)) {
+      this.activeSkillId = null
+    }
+
+    if (opts.feedback && opts.feedback.ok) {
+      this.handleFeedback(opts.feedback)
+      return
+    }
+
+    if (!opts.resetScene) {
+      this.world.syncFromState(this.match, Boolean(opts.animate))
+    }
+    if (opts.bannerText) this.hooks.banner(opts.bannerText)
+    this.hooks.stateChanged(this.match, this.activeSkillId)
   }
 
   pause(): void {
@@ -193,6 +262,8 @@ export class Game {
     this.mode = 'attract'
     this.activeSkillId = null
     this.hoveredCell = null
+    this.remoteAdapter = null
+    this.onlineClock = null
     clearTimeout(this.delayedWinVoiceTimer)
     this.audio.stopVoice()
     this.world.setHover(null, 1, 'place')
@@ -228,7 +299,7 @@ export class Game {
 
   /** Select or immediately cast a skill from the HUD skill dock. */
   selectSkill(skillId: string): void {
-    if (this.mode !== 'playing' || this.isBotTurn()) return
+    if (this.mode !== 'playing' || this.isInputLocked()) return
     if (this.activeSkillId === skillId) {
       this.cancelSkill()
       return
@@ -237,6 +308,16 @@ export class Game {
     if (!skill) return
 
     if (skill.target === 'instant') {
+      if (this.match.matchMode === 'online_room' && this.remoteAdapter) {
+        const chk = canCastSkill(this.match, skillId)
+        if (!chk.ok) {
+          this.audio.play('error')
+          if (chk.reason) this.hooks.banner(chk.reason)
+          return
+        }
+        this.remoteAdapter.castSkill(skillId)
+        return
+      }
       const res = castSkill(this.match, skillId)
       this.handleFeedback(res)
       return
@@ -257,7 +338,7 @@ export class Game {
   /** Arm a targeted skill for 3D board selection (used by voice/protocol commands). */
   armSkill(skillId: string): { ok: boolean; reason?: string } {
     if (this.mode !== 'playing') return { ok: false, reason: '非对局状态' }
-    if (this.isBotTurn()) return { ok: false, reason: '当前为对手回合' }
+    if (this.isInputLocked()) return { ok: false, reason: '当前为对手回合' }
     const skill = getSkillById(this.match.ruleset, skillId)
     if (!skill) return { ok: false, reason: '当前规则不含此技能' }
     if (skill.target === 'instant') return { ok: false, reason: '瞬发技能无需选格' }
@@ -314,6 +395,16 @@ export class Game {
   surrender(): ActionFeedback {
     if (this.mode !== 'playing') return { ok: false, reason: '非对局状态', actor: this.match.currentPlayer }
     this.activeSkillId = null
+    if (this.match.matchMode === 'online_room' && this.remoteAdapter) {
+      if (this.remoteAdapter.isWaitingForOpponent()) {
+        return { ok: false, reason: '对手尚未加入房间', actor: this.match.humanSide }
+      }
+      if (!this.remoteAdapter.canSendAction()) {
+        return { ok: false, reason: '正在同步对局，请稍候', actor: this.match.humanSide }
+      }
+      this.remoteAdapter.surrender()
+      return { ok: true, pending: true, actor: this.match.humanSide }
+    }
     const res = surrenderMatch(this.match)
     this.handleFeedback(res)
     return res
@@ -322,6 +413,27 @@ export class Game {
   /** Cast a skill immediately (instant or with explicit coordinate target). */
   castSkillDirect(skillId: string, target?: Coord): ActionFeedback {
     if (this.mode !== 'playing') return { ok: false, reason: '非对局状态', actor: this.match.currentPlayer }
+    if (this.match.matchMode === 'online_room' && this.remoteAdapter) {
+      if (this.isInputLocked()) {
+        return { ok: false, reason: '当前为对手回合', actor: this.match.humanSide }
+      }
+      const chk = canCastSkill(this.match, skillId, target)
+      if (!chk.ok || !chk.skill) {
+        this.audio.play('error')
+        if (chk.reason) this.hooks.banner(chk.reason)
+        return { ok: false, reason: chk.reason, actor: this.match.humanSide }
+      }
+      if (this.activeSkillId) this.activeSkillId = null
+      this.remoteAdapter.castSkill(skillId, target)
+      return {
+        ok: true,
+        pending: true,
+        coord: target,
+        skillId: chk.skill.id,
+        skillName: chk.skill.name,
+        actor: this.match.humanSide,
+      }
+    }
     const res = castSkill(this.match, skillId, target)
     if (res.ok && this.activeSkillId) this.activeSkillId = null
     this.handleFeedback(res)
@@ -339,6 +451,32 @@ export class Game {
   /** Public programmatic action (also used by smoke test & keyboard shortcuts). */
   interactCell(r: number, c: number): ActionFeedback {
     if (this.mode !== 'playing') return { ok: false, reason: '非对局状态', actor: this.match.currentPlayer }
+    if (this.match.matchMode === 'online_room' && this.remoteAdapter) {
+      if (this.isInputLocked()) {
+        return { ok: false, reason: '当前为对手回合，请稍候', actor: this.match.humanSide }
+      }
+      if (this.activeSkillId) {
+        const sid = this.activeSkillId
+        const chk = canCastSkill(this.match, sid, { r, c })
+        if (!chk.ok || !chk.skill) {
+          this.audio.play('error')
+          if (chk.reason) this.hooks.banner(chk.reason)
+          return { ok: false, reason: chk.reason, actor: this.match.humanSide }
+        }
+        this.activeSkillId = null
+        this.hooks.stateChanged(this.match, null)
+        this.remoteAdapter.castSkill(sid, { r, c })
+        return { ok: true, pending: true, coord: { r, c }, skillId: sid, skillName: chk.skill.name, actor: this.match.humanSide }
+      }
+      const chk = canPlaceStone(this.match, r, c)
+      if (!chk.ok) {
+        this.audio.play('error')
+        if (chk.reason) this.hooks.banner(chk.reason)
+        return { ok: false, reason: chk.reason, actor: this.match.humanSide }
+      }
+      this.remoteAdapter.place(r, c)
+      return { ok: true, pending: true, coord: { r, c }, actor: this.match.humanSide }
+    }
     if (this.activeSkillId) {
       const res = castSkill(this.match, this.activeSkillId, { r, c })
       if (res.ok) this.activeSkillId = null
@@ -352,6 +490,13 @@ export class Game {
 
   isBotTurn(): boolean {
     return isBotTurnState(this.match)
+  }
+
+  isInputLocked(): boolean {
+    if (this.match.matchMode === 'online_room' && !this.remoteAdapter?.canSendAction()) {
+      return true
+    }
+    return isWaitingForOpponentTurn(this.match)
   }
 
   private handleFeedback(res: ActionFeedback): void {
@@ -508,15 +653,17 @@ export class Game {
   step(dt: number): void {
     if (this.mode !== 'playing') return
     this.match.unranked ||= tuning.unranked
-    tickMatch(this.match, dt)
 
-    // Turn clock timeout auto-move: never freeze at 0:00
-    if (this.match.turnTimeLeft <= 0 && this.match.phase === 'playing') {
-      this.activeSkillId = null
-      this.botTimer = 0
-      const autoRes = resolveTurnTimeout(this.match)
-      if (autoRes) this.handleFeedback(autoRes)
-      return
+    if (this.match.matchMode !== 'online_room') {
+      tickMatch(this.match, dt)
+      // Turn clock timeout auto-move: never freeze at 0:00
+      if (this.match.turnTimeLeft <= 0 && this.match.phase === 'playing') {
+        this.activeSkillId = null
+        this.botTimer = 0
+        const autoRes = resolveTurnTimeout(this.match)
+        if (autoRes) this.handleFeedback(autoRes)
+        return
+      }
     }
 
     // Keyboard gentle orbit support (WASD / Arrow keys / Q & E)
@@ -547,6 +694,12 @@ export class Game {
   }
 
   render(_alpha: number, frameSeconds: number): void {
+    if (this.match.matchMode === 'online_room' && this.match.phase === 'playing' && this.onlineClock && !this.remoteAdapter?.isWaitingForOpponent()) {
+      const { receivedAt, remaining, elapsed } = this.onlineClock
+      const passed = Math.min(remaining, (performance.now() - receivedAt) / 1000)
+      this.match.turnTimeLeft = remaining - passed
+      this.match.elapsed = elapsed + passed
+    }
     this.time += frameSeconds
     if (this.mode === 'attract') {
       this.cam.update(frameSeconds, false, this.reducedMotion, this.time)
@@ -560,7 +713,7 @@ export class Game {
   }
 
   private updateHoverVisual(): void {
-    if (this.mode !== 'playing' || !this.hoveredCell || this.isBotTurn() || this.dragged) {
+    if (this.mode !== 'playing' || !this.hoveredCell || this.isInputLocked() || this.dragged) {
       this.world.setHover(null, this.match.currentPlayer, 'place')
       return
     }
@@ -659,7 +812,7 @@ export class Game {
       }
       if (this.pointers.size < 2) this.pinchDist = 0
 
-      if (wasTap && this.mode === 'playing' && !this.isBotTurn()) {
+      if (wasTap && this.mode === 'playing' && !this.isInputLocked()) {
         const cell = this.raycastCell(e.clientX, e.clientY)
         if (cell) this.interactCell(cell.r, cell.c)
       }

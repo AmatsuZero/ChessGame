@@ -165,6 +165,8 @@ export interface VoiceCommandResponse<T = unknown> {
 
 > **安全边界说明**：`parseUtterance()`（口语文本解析）在一期**永远不会**把玩家说话解析成 `board.place`、`match.start` 或 `match.restart`。外部 APP 只有显式构造结构化 JSON 请求才会触发这三条指令，彻底杜绝“说话误落子 / 误重开”。
 
+联机房间通过大厅创建和加入。在联机模式下，落子、出招、认输和再战返回 `data.phase: 'pending'` 时表示请求已提交。客户端应订阅棋局事件或重新读取 `state.get` 取得服务端确认后的状态。打开对局菜单后服务端继续计时。再战仅在结算后发起，双方接受后换边开局。
+
 ### 4.3 AI 友好的只读状态快照（`VoiceGameState`）
 
 ```ts

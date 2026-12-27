@@ -30,16 +30,21 @@ const UA_IOS_WECHAT =
 const UA_ANDROID_WECHAT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.122 Mobile Safari/537.36 XWEB/1260053 MMWEBSDK/20240504 MicroMessenger/8.0.50'
 
-const port = 4300 + Math.floor(Math.random() * 500)
-const url = `http://127.0.0.1:${port}/`
+let url
 const out = process.env.SHOTS_DIR ?? 'shots'
 mkdirSync(out, { recursive: true })
 
 const server = spawn(
   process.execPath,
-  ['node_modules/vite/bin/vite.js', 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'],
-  { stdio: 'ignore', detached: false },
+  ['node_modules/vite/bin/vite.js', 'preview', '--port', '0', '--host', '127.0.0.1', '--bypass-lock'],
+  { stdio: ['ignore', 'pipe', 'pipe'] },
 )
+let previewOutput = ''
+for (const stream of [server.stdout, server.stderr]) {
+  stream.setEncoding('utf8')
+  stream.on('data', chunk => { previewOutput = (previewOutput + chunk).slice(-4000) })
+}
+server.on('error', error => { previewOutput += String(error) })
 let browser
 const guard = setTimeout(() => fail('timed out'), 360_000)
 
@@ -76,19 +81,19 @@ async function fail(msg) {
 
 async function waitForServer() {
   for (let i = 0; i < 60; i += 1) {
+    if (server.exitCode !== null) break
+    url ??= previewOutput.match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0]
     try {
-      if ((await fetch(url)).ok) return
+      if (url && (await fetch(url)).ok) return
     } catch {}
     await new Promise(r => setTimeout(r, 250))
   }
-  throw new Error('preview server did not start')
+  throw new Error(`preview server did not start${previewOutput.trim() ? `\n${previewOutput.trim()}` : ''}`)
 }
 
 async function openGame(context, errors) {
   const page = await context.newPage()
-  page.on('console', m => m.type() === 'error' && errors.push(m.text()))
-  page.on('pageerror', e => errors.push(String(e)))
-  page.on('response', r => r.status() >= 400 && errors.push(`HTTP ${r.status()} ${r.url()}`))
+  watchErrors(page, errors)
   await page.goto(url)
   await page.waitForSelector('[data-screen="title"].is-active', { timeout: 30_000 })
   await page.evaluate(async () => {
@@ -109,6 +114,13 @@ async function openGame(context, errors) {
   })
   await page.waitForTimeout(700)
   return page
+}
+
+function watchErrors(page, errors) {
+  const redact = value => value.replace(/([?&]token=)[^&\s"']+/g, '$1[redacted]')
+  page.on('console', m => m.type() === 'error' && errors.push(redact(m.text())))
+  page.on('pageerror', e => errors.push(redact(String(e))))
+  page.on('response', r => r.status() >= 400 && errors.push(`HTTP ${r.status()} ${redact(r.url())}`))
 }
 
 const getState = page =>
@@ -164,6 +176,8 @@ async function assertHudLayout(page, label) {
     const vh = window.innerHeight
     const boxes = []
     const problems = []
+    const turnHead = document.querySelector('.hud-turn-head')
+    if (turnHead && turnHead.scrollWidth > turnHead.clientWidth + 1) problems.push('turn label or move count overflows its card')
     for (const sel of selectors) {
       const el = document.querySelector(sel)
       if (!el || el.hidden) continue
@@ -214,6 +228,14 @@ async function assertModalFits(page, screenSelector, label) {
     return problems
   }, screenSelector)
   if (issues.length) throw new Error(`${label} modal failed:\n  ${issues.join('\n  ')}`)
+}
+
+async function assertVisibleInViewport(page, selector, label) {
+  const box = await page.locator(selector).boundingBox()
+  const { width, height } = page.viewportSize()
+  if (!box || box.x < 0 || box.y < 0 || box.x + box.width > width + 1 || box.y + box.height > height + 1) {
+    throw new Error(`${label} clipped outside ${width}x${height}: ${JSON.stringify(box)}`)
+  }
 }
 
 try {
@@ -762,6 +784,149 @@ try {
   await page.waitForTimeout(300)
   await snap(page, '08-leaderboard.png')
   await desktop.close()
+
+  // 1B. Track 4 Real-Time 2-Player Online Room E2E (2 independent browser contexts: Create -> ?room= Invite -> Live Sync -> Trap Redaction -> Reload Reconnect -> Live SSE Drop Recovery -> Surrender -> Swap-Sides Rematch)
+  const hostCtx = await browser.newContext({ viewport: { width: 1280, height: 720 }, locale: 'zh-CN' })
+  const guestCtx = await browser.newContext({ viewport: { width: 1280, height: 720 }, locale: 'zh-CN' })
+  const hostPage = await openGame(hostCtx, errors)
+
+  // Host creates a Yu-Gi-Oh! online room from Lobby
+  await hostPage.click('[data-action="open-lobby"]')
+  await hostPage.waitForSelector('[data-screen="lobby"].is-active')
+  await hostPage.click('.ruleset-card[data-ruleset="yugioh"]')
+  await hostPage.click('[data-setting="matchMode"] button[data-value="online_room"]')
+  await hostPage.fill('.lobby-nick-input', '黑棋房主')
+  await hostPage.waitForTimeout(200)
+  await hostPage.click('[data-action="create-room"]')
+  await hostPage.waitForSelector('[data-screen="hud"].is-active', { timeout: 10_000 })
+  await hostPage.waitForSelector('.room-waiting-card.is-active', { timeout: 10_000 })
+  await hostPage.waitForTimeout(350)
+  const roomCode = (await hostPage.locator('.room-waiting-code').innerText()).trim()
+  if (!/^[A-Z2-9]{6}$/.test(roomCode)) {
+    throw new Error(`Expected 6-char online room code, got "${roomCode}"`)
+  }
+  await snap(hostPage, '24-track4-room-waiting.png')
+
+  // Guest opens the shareable invite URL (?room=CODE) in a second browser context
+  const guestPage = await guestCtx.newPage()
+  watchErrors(guestPage, errors)
+  await guestPage.goto(`${url}?room=${roomCode}`)
+  await guestPage.waitForSelector('[data-screen="hud"].is-active', { timeout: 30_000 })
+  await hostPage.waitForFunction(
+    () => !document.querySelector('.room-waiting-card')?.classList.contains('is-active'),
+    { timeout: 10_000 },
+  )
+  await hostPage.waitForTimeout(350)
+  await assertHudLayout(hostPage, 'online-host-hud')
+  await assertHudLayout(guestPage, 'online-guest-hud')
+
+  // Host (Black) sets hidden Yu-Gi-Oh! trap at (7, 8) and places stone at (7, 7)
+  await hostPage.click('.skill-btn[data-skill="ygo_set_trap"]')
+  await hostPage.waitForSelector('.hud-target-bar.is-active')
+  const hostTrapPt = await projectCell(hostPage, 7, 8)
+  await hostPage.mouse.click(hostTrapPt.x, hostTrapPt.y)
+  await hostPage.waitForFunction(() => window.__game.game.match.traps.length === 1, { timeout: 8_000 })
+
+  const hostCenterPt = await projectCell(hostPage, 7, 7)
+  await hostPage.mouse.click(hostCenterPt.x, hostCenterPt.y)
+
+  // Guest (White) must see Black's stone at (7, 7) in real time AND must NOT receive Host's hidden trap!
+  await guestPage.waitForFunction(() => window.__game.game.match.moveCount === 1, { timeout: 8_000 })
+  const guestLiveCheck = await guestPage.evaluate(() => ({
+    moveCount: window.__game.game.match.moveCount,
+    currentPlayer: window.__game.game.match.currentPlayer,
+    humanSide: window.__game.game.match.humanSide,
+    centerCell: window.__game.game.match.board[7 * 15 + 7],
+    visibleTraps: window.__game.game.match.traps.length,
+    syncText: document.querySelector('[data-slot="syncText"]')?.textContent ?? '',
+  }))
+  if (
+    guestLiveCheck.centerCell !== 1 ||
+    guestLiveCheck.currentPlayer !== 2 ||
+    guestLiveCheck.humanSide !== 2 ||
+    guestLiveCheck.visibleTraps !== 0
+  ) {
+    throw new Error(`Online live sync or trap redaction failed on Guest: ${JSON.stringify(guestLiveCheck)}`)
+  }
+  await snap(guestPage, '25-track4-online-match.png')
+
+  // Reloading the invite reclaims the saved seat and restores the board.
+  await guestPage.reload()
+  await guestPage.waitForSelector('[data-screen="hud"].is-active', { timeout: 30_000 })
+  await guestPage.waitForFunction(
+    () => window.__game.game.match.moveCount === 1 && window.__game.game.match.humanSide === 2,
+    { timeout: 10_000 },
+  )
+
+  // Guest steps onto Host's hidden trap at (7, 8) -> bounced on BOTH clients!
+  const guestTrapPt = await projectCell(guestPage, 7, 8)
+  await guestPage.mouse.click(guestTrapPt.x, guestTrapPt.y)
+  await hostPage.waitForFunction(
+    () => window.__game.game.match.traps.length === 0 && window.__game.game.match.currentPlayer === 1,
+    { timeout: 8_000 },
+  )
+  await guestPage.waitForFunction(() => window.__game.game.match.currentPlayer === 1, { timeout: 8_000 })
+
+  // Test real SSE network drop + Hearthstone-style automatic reconnect on Host!
+  await hostPage.evaluate(() => window.__game.roomClient.simulateNetworkDrop())
+  await hostPage.waitForSelector('.reconnect-overlay.is-active', { timeout: 4_000 })
+  await hostPage.waitForFunction(
+    () =>
+      window.__game.roomClient.connectionState === 'connected' &&
+      !document.querySelector('.reconnect-overlay')?.classList.contains('is-active'),
+    { timeout: 10_000 },
+  )
+
+  // Guest surrenders via 2-click HUD confirm -> BOTH clients enter Results screen!
+  await guestPage.click('.hud-surrender-btn')
+  await guestPage.waitForTimeout(160)
+  await guestPage.click('.hud-surrender-btn')
+  await hostPage.waitForSelector('[data-screen="results"].is-active', { timeout: 10_000 })
+  await guestPage.waitForSelector('[data-screen="results"].is-active', { timeout: 10_000 })
+  await hostPage.waitForTimeout(300)
+
+  // Two-player swap-sides rematch handshake!
+  await hostPage.click('[data-screen="results"] [data-action="restart"]')
+  await guestPage.waitForSelector('[data-screen="results"] [data-action="restart"].is-rematch-invited', { timeout: 8_000 })
+  await guestPage.waitForTimeout(250)
+  await snap(guestPage, '26-track4-online-rematch.png')
+
+  await guestPage.click('[data-screen="results"] [data-action="restart"]')
+  await hostPage.waitForSelector('[data-screen="hud"].is-active', { timeout: 10_000 })
+  await guestPage.waitForSelector('[data-screen="hud"].is-active', { timeout: 10_000 })
+  await hostPage.waitForFunction(() => window.__game.game.match.humanSide === 2 && window.__game.game.match.moveCount === 0, {
+    timeout: 8_000,
+  })
+  await guestPage.waitForFunction(() => window.__game.game.match.humanSide === 1 && window.__game.game.match.moveCount === 0, {
+    timeout: 8_000,
+  })
+
+  // A remote move updates the host's board while its menu is open. The voice reply stays pending until the server confirms.
+  await hostPage.click('.hud-pause')
+  await hostPage.waitForSelector('[data-screen="pause"].is-active')
+  const onlineVoice = await guestPage.evaluate(() => window.gomokuVoice.execute({ action: 'board.place', coord: 'H8' }))
+  if (!onlineVoice.ok || onlineVoice.data?.phase !== 'pending') {
+    throw new Error(`Expected a pending online voice action: ${JSON.stringify(onlineVoice)}`)
+  }
+  await hostPage.waitForFunction(() => window.__game.game.match.moveCount === 1 && window.__game.game.match.currentPlayer === 2, {
+    timeout: 8_000,
+  })
+  if (await hostPage.evaluate(() => window.__game.game.mode) !== 'paused') {
+    throw new Error('Online match update dismissed the open match menu')
+  }
+  await hostPage.click('[data-screen="pause"] [data-action="quit"]')
+  await hostPage.waitForSelector('[data-screen="title"].is-active')
+  await guestPage.waitForSelector('[data-screen="results"].is-active')
+  const leaveResult = await guestPage.evaluate(() => {
+    const { game, roomClient } = window.__game
+    return { winner: game.match.winner, peer: roomClient.snapshot.players[2] }
+  })
+  if (leaveResult.winner !== 1 || leaveResult.peer !== null || !await guestPage.locator('[data-screen="results"] [data-action="restart"]').isDisabled()) {
+    throw new Error(`Leaving an online game did not settle the result: ${JSON.stringify(leaveResult)}`)
+  }
+  console.log('smoke: online rooms (invite/live sync/trap privacy/reload/reconnect/rematch/leave) OK')
+  await guestCtx.close()
+  await hostCtx.close()
   }
 
   // 2. Mobile Portrait 390x844 & Landscape 844x390 (iOS Safari UA on WebKit, standard mobile touch on Chromium)
@@ -872,7 +1037,6 @@ try {
   await pPage.waitForTimeout(350)
   await assertModalFits(pPage, '[data-screen="board-studio"]', 'phone-portrait-studio')
   await snap(pPage, '16-phone-portrait-studio.png')
-  await portrait.close()
 
   // 3. Mobile Landscape 844x390
   const landscape = await browser.newContext({
@@ -893,6 +1057,42 @@ try {
   await lPage.waitForTimeout(550)
   await assertHudLayout(lPage, 'phone-landscape')
   await snap(lPage, '11-phone-landscape-hud.png')
+
+  // Reuse the two isolated mobile contexts for a cross-orientation room and a real touch move.
+  await pPage.goto(url)
+  await pPage.waitForSelector('[data-screen="title"].is-active')
+  await pPage.tap('[data-action="open-lobby"]')
+  await pPage.tap('[data-setting="matchMode"] [data-value="online_room"]')
+  await pPage.tap('[data-action="create-room"]')
+  await pPage.waitForSelector('.room-waiting-card.is-active')
+  await pPage.waitForSelector('[data-screen="lobby"]', { state: 'hidden' })
+  const mobileRoomCode = await pPage.locator('.room-waiting-code').innerText()
+  await assertVisibleInViewport(pPage, '.room-waiting-card', 'mobile room invitation')
+  await assertHudLayout(pPage, 'online-phone-portrait-waiting')
+  await snap(pPage, '27-online-phone-portrait-waiting.png')
+
+  await lPage.goto(url)
+  await lPage.waitForSelector('[data-screen="title"].is-active')
+  await lPage.tap('[data-action="open-lobby"]')
+  await lPage.fill('.lobby-join-input', mobileRoomCode)
+  await lPage.tap('[data-action="join-room"]')
+  await lPage.waitForSelector('[data-screen="hud"].is-active')
+  await lPage.waitForSelector('[data-screen="lobby"]', { state: 'hidden' })
+  await pPage.waitForFunction(() => window.__game.roomClient.snapshot?.status === 'playing' && window.__game.roomClient.connectionState === 'connected')
+  await assertHudLayout(pPage, 'online-phone-portrait')
+  await assertHudLayout(lPage, 'online-phone-landscape')
+  const mobileRoomCenter = await projectCell(pPage, 7, 7)
+  await pPage.tap('#game', { position: mobileRoomCenter })
+  await lPage.waitForFunction(() => window.__game.game.match.board[7 * 15 + 7] === 1)
+  await snap(lPage, '28-online-phone-landscape-hud.png')
+  await pPage.tap('.hud-pause')
+  await pPage.tap('[data-screen="pause"] [data-action="quit"]')
+  await pPage.waitForSelector('[data-screen="title"].is-active .resume-banner:not(.is-hidden)')
+  if (!(await pPage.locator('.resume-meta').innerText()).includes('炉石')) {
+    throw new Error('Opening and leaving an online room discarded the previous offline game')
+  }
+  console.log('smoke: mobile room join and touch move sync OK')
+  await portrait.close()
   await landscape.close()
   }
 

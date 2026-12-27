@@ -13,12 +13,21 @@ import { VOICE_CLIPS } from './game/assets-manifest'
 import {
   coordLabel,
   loadActiveMatch,
+  RULESETS,
   type ActionFeedback,
   type MatchMode,
   type MatchOptions,
   type MatchState,
   type RulesetId,
 } from './game/rules'
+import {
+  loadSavedRoomSession,
+  readRoomCodeFromUrl,
+  RoomClient,
+  type RoomConnectionState,
+  type RoomEventMeta,
+  type RoomSnapshot,
+} from './net/room-client'
 import {
   loadCustomBoardImage,
   resolveEffectiveBoardTheme,
@@ -31,9 +40,9 @@ import { VoiceCommandController } from './voice/controller'
 import { VOICE_PROTOCOL_VERSION, type VoiceCommandResponse } from './voice/protocol'
 import { BrowserSpeechRecognizer, describeSpeechError } from './voice/speech'
 
-function isLoopbackHost(): boolean {
+function isLocalPreview(): boolean {
   const h = window.location.hostname
-  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]'
+  return window.location.protocol === 'http:' || h === '127.0.0.1' || h === 'localhost' || h === '[::1]'
 }
 
 async function boot(): Promise<void> {
@@ -58,6 +67,10 @@ async function boot(): Promise<void> {
   let voiceController: VoiceCommandController | undefined
   let lastTurnPlayer: 1 | 2 = 1
   let lastTurnNumber = 1
+  let activeRoomSnapshot: RoomSnapshot | null = null
+  let roomWasReconnecting = false
+  let roomEndTimer = 0
+  let roomEntryPending = false
 
   const speech = new BrowserSpeechRecognizer({
     onStatus: (status, message) => {
@@ -96,7 +109,7 @@ async function boot(): Promise<void> {
   const syncAuthToUi = () => {
     const sess = ManusAuth.get_session()
     if (!sess) {
-      ui.setAuthState({ status: isLoopbackHost() ? 'local' : 'logged_out' })
+      ui.setAuthState({ status: isLocalPreview() ? 'local' : 'logged_out' })
       return
     }
     if (sess.status === 'authenticated' && sess.user) {
@@ -117,7 +130,7 @@ async function boot(): Promise<void> {
       syncAuthToUi()
       return sess.status === 'authenticated'
     } catch {
-      ui.setAuthState({ status: isLoopbackHost() ? 'local' : 'offline' })
+      ui.setAuthState({ status: isLocalPreview() ? 'local' : 'offline' })
       return false
     }
   }
@@ -160,7 +173,7 @@ async function boot(): Promise<void> {
 
   const submitOnlineScore = async (match: MatchState) => {
     lastFinishedMatch = match
-    if (match.unranked || match.score <= 0) {
+    if (match.matchMode === 'online_room' || match.unranked || match.score <= 0) {
       ui.setOnlineSubmitState({ state: 'hidden' })
       return
     }
@@ -195,6 +208,12 @@ async function boot(): Promise<void> {
 
   const startMatch = (ruleset: RulesetId, matchMode: MatchMode, options: MatchOptions = {}) => {
     if (!game) return
+    clearTimeout(roomEndTimer)
+    if (roomClient.active) {
+      void roomClient.leaveRoom(true)
+      activeRoomSnapshot = null
+      ui.setRoomView(null, 'disconnected')
+    }
     lastRuleset = ruleset
     lastMode = matchMode
     lastOptions = { ...options }
@@ -219,6 +238,12 @@ async function boot(): Promise<void> {
 
   const resumeSnapshot = (snapshot: MatchState) => {
     if (!game) return
+    clearTimeout(roomEndTimer)
+    if (roomClient.active) {
+      void roomClient.leaveRoom(true)
+      activeRoomSnapshot = null
+      ui.setRoomView(null, 'disconnected')
+    }
     lastRuleset = snapshot.ruleset
     lastMode = snapshot.matchMode
     lastOptions = {
@@ -259,6 +284,14 @@ async function boot(): Promise<void> {
 
   const simulateDisconnect = () => {
     if (!game || (game.mode !== 'playing' && game.mode !== 'paused')) return
+    if (game.match.matchMode === 'online_room' && roomClient.active) {
+      if (game.mode === 'paused') {
+        game.resume()
+        ui.show('hud')
+      }
+      roomClient.simulateNetworkDrop()
+      return
+    }
     const moves = game.match.moveCount
     if (game.mode === 'paused') {
       game.resume()
@@ -280,9 +313,28 @@ async function boot(): Promise<void> {
   const ui = new Ui(i18n, save, audio, input, {
     startMatch,
     resumeSnapshot,
+    createOnlineRoom: (ruleset, forbiddenMoves, nickname) => {
+      void handleCreateOnlineRoom(ruleset, forbiddenMoves, nickname)
+    },
+    joinOnlineRoom: (code, nickname) => {
+      void handleJoinOnlineRoom(code, nickname)
+    },
+    resumeOnlineRoom: () => {
+      void handleResumeOnlineRoom()
+    },
+    requestOnlineRematch: () => {
+      void handleRequestOnlineRematch()
+    },
+    leaveOnlineRoom: () => {
+      void handleLeaveOnlineRoom()
+    },
     resume,
     restart: () => startMatch(lastRuleset, lastMode, lastOptions),
     quit: () => {
+      if (roomClient.active) {
+        void handleLeaveOnlineRoom()
+        return
+      }
       game?.toTitle()
       ui.show('title')
     },
@@ -401,6 +453,205 @@ async function boot(): Promise<void> {
     speech.supported ? i18n.t('voice.statusIdle') : describeSpeechError('unsupported'),
   )
   window.addEventListener('manus-auth-change', syncAuthToUi)
+
+  const sendRoomAction = (action: Parameters<RoomClient['sendAction']>[0]) => {
+    const code = roomClient.code
+    void roomClient.sendAction(action).then(res => {
+      if (!res.ok && res.reason && roomClient.active && roomClient.code === code) {
+        audio.play('error')
+        ui.banner(res.reason)
+      }
+    })
+  }
+
+  const onlineAdapter = {
+    isWaitingForOpponent: () => activeRoomSnapshot?.status === 'waiting',
+    canSendAction: () => activeRoomSnapshot?.status === 'playing' && roomClient.connectionState === 'connected' && !roomClient.actionPending,
+    place: (r: number, c: number) => sendRoomAction({ type: 'place', r, c }),
+    castSkill: (skillId: string, target?: { r: number; c: number }) => sendRoomAction({ type: 'skill', skillId, target }),
+    surrender: () => sendRoomAction({ type: 'surrender' }),
+  }
+
+  const applyRoomSnapshot = (
+    snap: RoomSnapshot,
+    eventType: 'snapshot' | 'match_started' | 'action' | 'presence' | 'rematch_requested' | 'rematch_started',
+    feedback?: ActionFeedback | null,
+    meta?: RoomEventMeta,
+    opts?: { resetScene?: boolean; bannerText?: string },
+  ) => {
+    const previous = activeRoomSnapshot
+    const newRound = previous?.code === snap.code && snap.round > previous.round
+    const started = snap.status === 'playing' && (previous?.status !== 'playing' || newRound)
+    activeRoomSnapshot = snap
+    lastRuleset = snap.ruleset
+    ui.setRoomView(snap, roomClient.connectionState)
+    if (!game) return
+
+    const resetScene = Boolean(opts?.resetScene || newRound)
+    let bannerText = opts?.bannerText
+    if (newRound) {
+      clearTimeout(roomEndTimer)
+      audio.play('reconnect')
+      ui.show('hud')
+      bannerText = `第 ${snap.round} 局开战！互换先后手 · 你执${snap.you.playerId === 1 ? '黑' : '白'}`
+    } else if (eventType === 'match_started' || (previous?.status === 'waiting' && started)) {
+      audio.play('reconnect')
+      bannerText = `对手已加入房间 ${snap.code}！${RULESETS[snap.ruleset].name} · 黑方先手`
+    } else if (eventType === 'rematch_requested' && meta?.requestedBy && meta.requestedBy !== snap.you.playerId) {
+      audio.play('ui')
+      bannerText = '对手邀请再来一局！点击「接受」立即互换先后手开战'
+    } else if (eventType === 'presence' && meta?.actor && meta.actor !== snap.you.playerId) {
+      if (meta.left) bannerText = '对手已离开房间'
+      else if (meta.online === false) bannerText = '对手网络波动，等待对方自动重连…'
+      else if (meta.reconnected) {
+        audio.play('reconnect')
+        bannerText = '对手已重连回到棋桌！'
+      }
+    }
+
+    game.syncOnlineRoom(snap.match, onlineAdapter, {
+      feedback: eventType === 'action' ? feedback : null,
+      animate: eventType === 'action',
+      resetScene,
+      bannerText,
+    })
+    lastTurnPlayer = game.match.currentPlayer
+    lastTurnNumber = game.match.turnNumber
+    if (started) {
+      voiceController?.emit('match_started', {
+        matchId: snap.match.matchId,
+        ruleset: snap.ruleset,
+        matchMode: snap.match.matchMode,
+        humanSide: snap.you.playerId,
+        round: snap.round,
+      })
+    }
+
+    ui.updateHud(game.match, game.activeSkillId, game.cam.preset)
+    if (snap.match.phase !== 'playing' && eventType === 'snapshot' && ui.screen !== 'results') {
+      clearTimeout(roomEndTimer)
+      void submitOnlineScore(snap.match)
+      ui.showResults(snap.match)
+    }
+  }
+
+  const roomClient = new RoomClient({
+    onSnapshot: (snap, eventType, feedback, meta) => {
+      if (roomEntryPending && !activeRoomSnapshot) return
+      applyRoomSnapshot(snap, eventType, feedback, meta)
+    },
+    onConnectionChange: (state: RoomConnectionState, attempt: number, detail?: string) => {
+      ui.setRoomView(activeRoomSnapshot, state)
+      if (state === 'reconnecting') {
+        roomWasReconnecting = true
+        ui.setLiveReconnectState(true, attempt, detail)
+      } else if (state === 'connected') {
+        ui.setLiveReconnectState(false, 0)
+        if (roomWasReconnecting) {
+          roomWasReconnecting = false
+          audio.play('reconnect')
+          ui.banner('重连成功 · 已同步最新 3D 联机棋局！')
+        }
+      } else if (state === 'disconnected') {
+        roomWasReconnecting = false
+        ui.setLiveReconnectState(false, 0)
+      }
+    },
+    onRoomClosed: reason => {
+      clearTimeout(roomEndTimer)
+      activeRoomSnapshot = null
+      ui.setRoomView(null, 'disconnected')
+      ui.setLiveReconnectState(false, 0)
+      game?.toTitle()
+      ui.show('title')
+      ui.banner(reason)
+    },
+  })
+
+  async function enterOnlineRoom(
+    connect: () => ReturnType<RoomClient['reconnectSavedSession']>,
+    describe: (snap: RoomSnapshot, reconnected: boolean) => string | undefined,
+  ): Promise<boolean> {
+    if (!game || roomEntryPending) return false
+    const entryScreen = ui.screen
+    roomEntryPending = true
+    ui.setRoomBusy(true, null)
+    audio.unlock()
+    audio.startMusic()
+    const res = await connect()
+    roomEntryPending = false
+    ui.setRoomBusy(false, null)
+    if (ui.screen !== entryScreen) {
+      if (res.ok) void roomClient.leaveRoom(true)
+      return false
+    }
+    if (!res.ok) {
+      if (res.superseded) return false
+      ui.setRoomBusy(false, res.reason)
+      audio.play('error')
+      if (entryScreen === 'title') {
+        ui.refreshResumeBanner()
+        ui.banner(res.reason)
+      }
+      return false
+    }
+    clearTimeout(roomEndTimer)
+    const snap = roomClient.snapshot ?? res.snapshot
+    ui.show('hud')
+    applyRoomSnapshot(snap, 'snapshot', null, undefined, {
+      resetScene: true,
+      bannerText: describe(snap, 'reconnected' in res && Boolean(res.reconnected)),
+    })
+    if (snap.status === 'waiting') void roomClient.fetchLanInfo().then(info => ui.setLanInfo(info))
+    loop.resetAccumulator()
+    return true
+  }
+
+  function handleCreateOnlineRoom(ruleset: RulesetId, forbiddenMoves: boolean, nickname: string): Promise<boolean> {
+    return enterOnlineRoom(
+      () => roomClient.createRoom({ ruleset, forbiddenMoves, nickname }),
+      snap => snap.status === 'playing' ? `房间 ${snap.code} 已开战` : undefined,
+    )
+  }
+
+  function handleJoinOnlineRoom(code: string, nickname: string): Promise<boolean> {
+    return enterOnlineRoom(
+      () => roomClient.joinRoom(code, { nickname }),
+      (snap, reconnected) => reconnected
+        ? `已重连回到房间 ${snap.code} · 第 ${snap.match.moveCount} 手`
+        : `已加入房间 ${snap.code} · 你执${snap.you.playerId === 1 ? '黑' : '白'}`,
+    )
+  }
+
+  function handleResumeOnlineRoom(): Promise<boolean> {
+    return enterOnlineRoom(
+      () => roomClient.reconnectSavedSession(),
+      snap => `已重连房间 ${snap.code} · 第 ${snap.match.moveCount} 手`,
+    )
+  }
+
+  async function handleRequestOnlineRematch(): Promise<void> {
+    const res = await roomClient.requestRematch()
+    if (!res.ok) {
+      audio.play('error')
+      if (res.reason) ui.banner(res.reason)
+      return
+    }
+    audio.play('ui')
+    if (!res.started) {
+      ui.banner('已向对手发送再来一局邀请，等待对方确认…')
+    }
+  }
+
+  async function handleLeaveOnlineRoom(): Promise<void> {
+    clearTimeout(roomEndTimer)
+    activeRoomSnapshot = null
+    const leaving = roomClient.leaveRoom(true)
+    ui.setRoomView(null, 'disconnected')
+    game?.toTitle()
+    ui.show('title')
+    await leaving
+  }
 
   // Progressive Boot: load Three.js renderer, game world, bundled CJK fonts, and 4 GLB tabletop props.
   let loaded = 0
@@ -528,7 +779,8 @@ async function boot(): Promise<void> {
     onAction: emitGameAction,
     end: match => {
       void submitOnlineScore(match)
-      window.setTimeout(() => ui.showResults(match), match.phase === 'won' ? 1250 : 800)
+      clearTimeout(roomEndTimer)
+      roomEndTimer = window.setTimeout(() => ui.showResults(match), match.phase === 'won' ? 1250 : 800)
     },
   })
   game.reducedMotion = save.data.reducedMotion
@@ -537,8 +789,8 @@ async function boot(): Promise<void> {
   // Preload 4 generated tabletop GLB props behind the progress bar (gracefully tolerates any missing prop).
   await track(game.preloadProps(assets))
 
-  // On deployed Manus hosts (or OAuth return), prepare Manus session silently; local loopback stays 0-error offline until clicked.
-  if (!isLoopbackHost() || new URLSearchParams(window.location.search).get('manus_login') === '1') {
+  // Deployed HTTPS sites prepare the Manus account automatically. Local and LAN games can boot independently.
+  if (!isLocalPreview() || new URLSearchParams(window.location.search).get('manus_login') === '1') {
     void ensureAuthPrepared()
   }
 
@@ -556,7 +808,7 @@ async function boot(): Promise<void> {
     getMode: () => g.mode,
     getMatch: () => g.match,
     getActiveSkillId: () => g.activeSkillId,
-    isBotTurn: () => g.isBotTurn(),
+    isBotTurn: () => g.isInputLocked(),
     getCameraPreset: () => g.cam.preset,
     getBoardTheme: () => save.data.boardTheme,
     getEffectiveBoardTheme: () =>
@@ -592,6 +844,14 @@ async function boot(): Promise<void> {
     resume,
     startMatch,
     restartMatch: () => startMatch(lastRuleset, lastMode, lastOptions),
+    requestOnlineRematch: () => {
+      const snap = activeRoomSnapshot
+      if (!snap || roomClient.connectionState !== 'connected' || roomClient.actionPending) return false
+      const side = snap.you.playerId
+      if (snap.status !== 'ended' || snap.players[side]?.rematchRequested || !snap.players[side === 1 ? 2 : 1]) return false
+      void handleRequestOnlineRematch()
+      return true
+    },
     undo: () => {
       const res = g.undoLastMove()
       if (res.ok) {
@@ -630,11 +890,24 @@ async function boot(): Promise<void> {
   loop.start()
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && g.mode === 'playing') pause()
+    if (document.hidden && g.mode === 'playing' && g.match.matchMode !== 'online_room') pause()
   })
   window.addEventListener('game:pause', pause)
 
-  window.setTimeout(() => ui.show('title'), 220)
+  const inviteCode = readRoomCodeFromUrl()
+  if (inviteCode) {
+    window.setTimeout(() => {
+      ui.show('title')
+      ui.push('lobby')
+      ui.prefillJoinRoomCode(inviteCode)
+      const saved = loadSavedRoomSession()
+      const fallbackNick =
+        (saved?.code === inviteCode && saved.nickname) || (save.data.playerName === 'PLAYER' ? '' : save.data.playerName)
+      void handleJoinOnlineRoom(inviteCode, fallbackNick)
+    }, 220)
+  } else {
+    window.setTimeout(() => ui.show('title'), 220)
+  }
   // Read-only test & debug inspection hook for Playwright E2E smoke test.
   ;(window as unknown as { __game: unknown }).__game = {
     game: g,
@@ -643,6 +916,7 @@ async function boot(): Promise<void> {
     save,
     audio,
     voiceController,
+    roomClient,
     env: detectBrowserEnv(),
   }
 }

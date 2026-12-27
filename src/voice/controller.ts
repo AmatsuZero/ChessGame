@@ -67,6 +67,7 @@ export interface VoiceGameHost {
   resume(): void
   startMatch(ruleset: RulesetId, matchMode: MatchMode, options?: MatchOptions): void
   restartMatch(): void
+  requestOnlineRematch?(): boolean
   undo?(): { ok: boolean; reason?: string }
   canUndo?(): boolean
   surrender?(): ActionFeedback
@@ -441,6 +442,11 @@ export class VoiceCommandController {
       if (!fb.ok) {
         return this.reply(false, 'INVALID_STATE', 'skill.cast', fb.reason ?? '技能发动失败。')
       }
+      if (fb.pending) {
+        return this.reply(true, 'OK', 'skill.cast', `已提交「${skill.name}」，等待房间确认。`, {
+          phase: 'pending', skillId: skill.id, skillName: skill.name,
+        })
+      }
       const instantReply =
         fb.event === 'cards_drawn'
           ? `已发动「${skill.name}」，补充了 ${fb.drawnCards?.length ?? 0} 张手牌！`
@@ -476,6 +482,11 @@ export class VoiceCommandController {
         return this.reply(false, 'INVALID_TARGET', 'skill.cast', fb.reason ?? '技能施放失败。')
       }
       const coord = formatCoord(pt.r, pt.c)
+      if (fb.pending) {
+        return this.reply(true, 'OK', 'skill.cast', `已提交 ${coord} 的技能请求，等待房间确认。`, {
+          phase: 'pending', skillId: skill.id, skillName: skill.name, coord, r: pt.r, c: pt.c,
+        })
+      }
       const castReply =
         fb.event === 'trap_swept'
           ? `已在 ${coord} 发动「${skill.name}」，摧毁了敌方隐藏陷阱！`
@@ -571,6 +582,9 @@ export class VoiceCommandController {
       return this.reply(false, 'INVALID_STATE', 'match.pause', '当前不在对局进行中，无需暂停。')
     }
     this.host.pause()
+    if (this.host.getMatch().matchMode === 'online_room') {
+      return this.reply(true, 'OK', 'match.pause', '已打开对局菜单，联机回合继续计时。')
+    }
     return this.reply(true, 'OK', 'match.pause', '已暂停对局。')
   }
 
@@ -585,6 +599,9 @@ export class VoiceCommandController {
   private handleMatchUndo(): VoiceCommandResponse {
     if (this.host.getMode() !== 'playing') {
       return this.reply(false, 'INVALID_STATE', 'match.undo', '当前不在对局进行中，无法悔棋。')
+    }
+    if (this.host.getMatch().matchMode === 'online_room') {
+      return this.reply(false, 'CANNOT_UNDO', 'match.undo', '联机对战模式不支持悔棋。')
     }
     if (this.host.isBotTurn()) {
       this.host.playErrorSfx?.()
@@ -626,6 +643,9 @@ export class VoiceCommandController {
     if (!fb.ok) {
       return this.reply(false, 'INVALID_STATE', 'match.surrender', fb.reason ?? '认输失败。')
     }
+    if (fb.pending) {
+      return this.reply(true, 'OK', 'match.surrender', '已提交认输请求，等待房间确认。', { phase: 'pending' })
+    }
     return this.reply(true, 'OK', 'match.surrender', '已认输，本局结束。', {
       winner: this.host.getMatch().winner,
     })
@@ -663,6 +683,11 @@ export class VoiceCommandController {
       return this.reply(false, 'INVALID_TARGET', 'board.place', fb.reason ?? '该位置操作无效。')
     }
     const label = formatCoord(pt.r, pt.c)
+    if (fb.pending) {
+      return this.reply(true, 'OK', 'board.place', `已提交 ${label} 的棋盘操作，等待房间确认。`, {
+        phase: 'pending', coord: label, r: pt.r, c: pt.c,
+      })
+    }
     const msg =
       fb.event === 'trap_triggered'
         ? fb.trapKind === 'mind_control'
@@ -686,6 +711,9 @@ export class VoiceCommandController {
   ): VoiceCommandResponse {
     if (!VALID_RULESETS.has(cmd.ruleset)) {
       return this.reply(false, 'INVALID_COMMAND', 'match.start', '不支持的规则集。')
+    }
+    if (cmd.matchMode !== undefined && cmd.matchMode !== 'local_2p' && cmd.matchMode !== 'vs_bot') {
+      return this.reply(false, 'INVALID_COMMAND', 'match.start', '请通过大厅创建或加入联机房间。')
     }
     const mode = this.host.getMode()
     if ((mode === 'playing' || mode === 'paused') && !cmd.force) {
@@ -714,6 +742,13 @@ export class VoiceCommandController {
     cmd: Extract<VoiceCommandRequest, { action: 'match.restart' }>,
   ): VoiceCommandResponse {
     const mode = this.host.getMode()
+    if (this.host.getMatch().matchMode === 'online_room' && mode !== 'attract') {
+      if (mode !== 'ended') return this.reply(false, 'MATCH_IN_PROGRESS', 'match.restart', '联机对局结束后可邀请对手再战。')
+      if (!this.host.requestOnlineRematch?.()) {
+        return this.reply(false, 'INVALID_STATE', 'match.restart', '当前无法发送联机再战请求。')
+      }
+      return this.reply(true, 'OK', 'match.restart', '已提交再战请求，双方确认后开局。', { phase: 'pending' })
+    }
     if (mode !== 'ended' && !cmd.force) {
       return this.reply(
         false,

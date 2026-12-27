@@ -1,5 +1,6 @@
 import express from 'express'
 import { createExpressMiddleware } from '@trpc/server/adapters/express'
+import { createRoomsMiddleware } from './rooms-http.mjs'
 import { registerOAuthRoutes, createContext, webdevRouter, router, publicPlatformConfig } from './webdev-adapter.mjs'
 
 export function createGameApp(gameRouter, { leaderboard } = {}) {
@@ -7,6 +8,7 @@ export function createGameApp(gameRouter, { leaderboard } = {}) {
   app.disable('x-powered-by')
   if (leaderboard) app.use(leaderboard.middleware)
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }))
+  app.use(createRoomsMiddleware())
   app.get('/api/auth/config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.json(publicPlatformConfig())

@@ -24,6 +24,8 @@ import {
 describe('Track 3 — Classic Skill cooldowns, 1-skill/turn & Black forbidden moves', () => {
   it('enforces 1-skill-per-turn cap and independent cooldown ticking', () => {
     const m = createMatch('classic_skill', 'local_2p')
+    expect(m.resources).toEqual({ 1: 2, 2: 2 })
+    expect(m.maxResources).toEqual({ 1: 6, 2: 6 })
     m.resources[1] = 6
     placeStone(m, 7, 7) // B
     placeStone(m, 7, 8) // W

@@ -1,3 +1,5 @@
+import { DEFAULT_RULES_PARAMS } from '../../server/rules-engine.mjs'
+
 /**
  * Central gameplay & 3D tabletop tuning defaults for 万象技能五子棋.
  * Source defaults remain immutable for Tweak Reset; gameplay reads mutable CONFIG.
@@ -21,20 +23,7 @@ export const DEFAULT_CONFIG = {
     defaultYaw: 0.36,
     orbitDamping: 10,
   },
-  rules: {
-    /** Seconds per turn before soft warning / auto-pass timer display. */
-    turnSeconds: 60,
-    /** Starting energy in classic skill Gomoku. */
-    startEnergy: 2,
-    /** Energy cap in classic skill Gomoku. */
-    energyCap: 5,
-    /** Base score awarded for a victorious match. */
-    winBaseScore: 1500,
-    /** Bonus per unused move under 45 moves. */
-    efficiencyBonusPerMove: 40,
-    /** Bonus per skill effectively cast in a winning match. */
-    skillCastBonus: 120,
-  },
+  rules: DEFAULT_RULES_PARAMS.rules,
 } as const
 
 type MutableConfig<T> = {

@@ -14,6 +14,7 @@ import {
   getViewerPlayer,
   isBotTurnState,
   isTrapSkillId,
+  isWaitingForOpponentTurn,
   loadActiveMatch,
   matchStars,
   RULESET_LIST,
@@ -40,6 +41,16 @@ import {
 } from '../game/themes'
 import type { VoiceCommandResponse } from '../voice/protocol'
 import type { SpeechStatus } from '../voice/speech'
+import {
+  buildInviteUrl,
+  clearRoomSession,
+  copyTextToClipboard,
+  loadSavedRoomSession,
+  normalizeRoomCodeInput,
+  type LanInfo,
+  type RoomConnectionState,
+  type RoomSnapshot,
+} from '../net/room-client'
 
 export type Screen = 'boot' | 'title' | 'lobby' | 'hud' | 'pause' | 'settings' | 'board-studio' | 'leaderboard' | 'results'
 
@@ -73,6 +84,11 @@ export type OnlineSubmitView =
 export type UiActions = {
   startMatch(ruleset: RulesetId, matchMode: MatchMode, options?: MatchOptions): void
   resumeSnapshot(snapshot: MatchState): void
+  createOnlineRoom(ruleset: RulesetId, forbiddenMoves: boolean, nickname: string): void
+  joinOnlineRoom(code: string, nickname: string): void
+  resumeOnlineRoom(): void
+  requestOnlineRematch(): void
+  leaveOnlineRoom(): void
   resume(): void
   restart(): void
   quit(): void
@@ -148,8 +164,14 @@ export class Ui {
   private authView: AuthViewState = { status: 'local' }
   private onlineBoard: OnlineBoardView = { state: 'idle' }
   private onlineSubmit: OnlineSubmitView = { state: 'hidden' }
-  private previewRoomCode = `GMK-${Math.floor(1000 + Math.random() * 9000)}`
+  private roomSnapshot: RoomSnapshot | null = null
+  private roomConnection: RoomConnectionState = 'disconnected'
+  private lanInfo: LanInfo = { ips: [], urls: [], host: '' }
+  private roomBusy = false
+  private roomError: string | null = null
+  private resumeKind: 'room' | 'local' | null = null
   private reconnecting = false
+  private liveReconnectActive = false
   private lastSfxPreviewAt = 0
   private studioPreviewTimer = 0
   private studioImageNote: string | null = null
@@ -241,6 +263,7 @@ export class Ui {
       this.renderAuthChip()
     }
     if (screen === 'lobby') this.renderLobbySelection()
+    if (screen === 'pause') this.renderPauseRoomControls()
     if (screen === 'settings') this.refreshSettings()
     if (screen === 'board-studio') this.renderBoardStudio()
     if (screen === 'leaderboard') {
@@ -311,22 +334,166 @@ export class Ui {
   // ─── resume snapshot banner (Hearthstone-style recovery) ────────────────
 
   refreshResumeBanner(): void {
-    const snap = loadActiveMatch()
     const card = this.q('.resume-banner')
+    const savedRoom = loadSavedRoomSession()
+    if (savedRoom) {
+      this.resumeKind = 'room'
+      card.classList.remove('is-hidden')
+      const ruleset = RULESETS[savedRoom.ruleset]
+      const sideLabel = savedRoom.playerId === 1 ? this.i18n.t('hud.black') : this.i18n.t('hud.white')
+      this.q('.resume-title-text').textContent = this.i18n.t('menu.resumeRoomTitle')
+      this.q('.resume-meta').textContent = this.i18n.t('menu.resumeRoomMeta', {
+        code: savedRoom.code,
+        ruleset: ruleset.name,
+        side: sideLabel,
+      })
+      this.q('.resume-action-label').textContent = this.i18n.t('menu.resumeRoomAction')
+      this.q('.resume-discard-btn').textContent = this.i18n.t('menu.discardRoom')
+      return
+    }
+
+    const snap = loadActiveMatch()
     if (!snap) {
+      this.resumeKind = null
       card.classList.add('is-hidden')
       return
     }
+    this.resumeKind = 'local'
     card.classList.remove('is-hidden')
     const ruleset = RULESETS[snap.ruleset]
     const modeLabel = this.i18n.t(`lobby.mode.${snap.matchMode}`)
     const turnLabel = snap.currentPlayer === 1 ? this.i18n.t('hud.black') : this.i18n.t('hud.white')
+    this.q('.resume-title-text').textContent = this.i18n.t('menu.resumeTitle')
     this.q('.resume-meta').textContent = this.i18n.t('menu.resumeMeta', {
       ruleset: ruleset.name,
       mode: modeLabel,
       moves: snap.moveCount,
       turn: turnLabel,
     })
+    this.q('.resume-action-label').textContent = this.i18n.t('menu.resumeAction')
+    this.q('.resume-discard-btn').textContent = this.i18n.t('menu.discardSnapshot')
+  }
+
+  // ─── online & LAN multiplayer room UI helpers ───────────────────────────
+
+  setLanInfo(info: LanInfo): void {
+    this.lanInfo = info
+    this.renderLanBadges()
+  }
+
+  setRoomBusy(busy: boolean, error: string | null = null): void {
+    this.roomBusy = busy
+    this.roomError = error
+    this.renderLobbyRoomControls()
+  }
+
+  prefillJoinRoomCode(code: string): void {
+    const clean = normalizeRoomCodeInput(code)
+    this.selectedMode = 'online_room'
+    const input = this.root.querySelector<HTMLInputElement>('.lobby-join-input')
+    if (input) input.value = clean
+    this.renderLobbySelection()
+  }
+
+  setRoomView(snapshot: RoomSnapshot | null, connection: RoomConnectionState): void {
+    this.roomSnapshot = snapshot
+    this.roomConnection = connection
+    this.renderWaitingRoomOverlay()
+    this.renderPauseRoomControls()
+    if (this.screen === 'results') this.renderResultsRematchControls()
+  }
+
+  setLiveReconnectState(active: boolean, attempt: number, detail?: string): void {
+    this.liveReconnectActive = active
+    const overlay = this.q('.reconnect-overlay')
+    const status = this.q('.reconnect-status')
+    const bar = this.q<HTMLElement>('.reconnect-bar i')
+    if (active) {
+      overlay.classList.add('is-active')
+      status.textContent = detail
+        ? `${this.i18n.t('hud.roomReconnecting', { n: Math.max(1, attempt) })}（${detail}）`
+        : this.i18n.t('hud.roomReconnecting', { n: Math.max(1, attempt) })
+      const progress = Math.min(0.9, 0.25 + attempt * 0.16)
+      bar.style.transform = `scaleX(${progress})`
+    } else if (!this.reconnecting) {
+      overlay.classList.remove('is-active')
+      bar.style.transform = 'scaleX(0.1)'
+    }
+  }
+
+  private readRoomNickname(): string {
+    const input = this.root.querySelector<HTMLInputElement>('.lobby-nick-input')
+    const typed = input?.value.trim()
+    if (typed) {
+      this.save.update({ playerName: typed.slice(0, 16) })
+      return typed.slice(0, 16)
+    }
+    if (this.authView.userName) return this.authView.userName.slice(0, 16)
+    return this.save.data.playerName === 'PLAYER' ? '' : this.save.data.playerName
+  }
+
+  private renderLanBadges(): void {
+    const firstUrl = this.lanInfo.urls[0]
+    const lobbyLan = this.root.querySelector<HTMLElement>('.lobby-lan-pill')
+    if (lobbyLan) {
+      if (firstUrl) {
+        lobbyLan.textContent = this.i18n.t('lobby.roomLanReady', { url: firstUrl })
+        lobbyLan.classList.remove('is-hidden')
+      } else {
+        lobbyLan.classList.add('is-hidden')
+      }
+    }
+    const waitLanBtn = this.root.querySelector<HTMLButtonElement>('.room-waiting-lan-btn')
+    if (waitLanBtn) {
+      waitLanBtn.classList.toggle('is-hidden', !firstUrl)
+      if (firstUrl && this.roomSnapshot) {
+        waitLanBtn.title = buildInviteUrl(this.roomSnapshot.code, firstUrl)
+      }
+    }
+  }
+
+  private renderLobbyRoomControls(): void {
+    const createBtn = this.root.querySelector<HTMLButtonElement>('[data-action="create-room"]')
+    const joinBtn = this.root.querySelector<HTMLButtonElement>('[data-action="join-room"]')
+    const errEl = this.root.querySelector<HTMLElement>('.lobby-room-error')
+    if (createBtn) createBtn.disabled = this.roomBusy
+    if (joinBtn) joinBtn.disabled = this.roomBusy
+    this.q<HTMLButtonElement>('[data-action="start-lobby-match"]').disabled = this.roomBusy && this.selectedMode === 'online_room'
+    this.q<HTMLButtonElement>('[data-action="resume-snapshot"]').disabled = this.roomBusy
+    if (errEl) {
+      errEl.textContent = this.roomError ?? ''
+      errEl.classList.toggle('is-hidden', !this.roomError)
+    }
+  }
+
+  private renderWaitingRoomOverlay(): void {
+    const box = this.root.querySelector<HTMLElement>('.room-waiting-card')
+    if (!box) return
+    const snap = this.roomSnapshot
+    const show = Boolean(snap && snap.status === 'waiting')
+    box.classList.toggle('is-active', show)
+    box.setAttribute('aria-hidden', String(!show))
+    if (!show || !snap) return
+    this.q('.room-waiting-code').textContent = snap.code
+    this.q('.room-waiting-url').textContent = buildInviteUrl(snap.code)
+    this.renderLanBadges()
+  }
+
+  private renderPauseRoomControls(): void {
+    const isRoom = Boolean(this.roomSnapshot)
+    const title = this.q('[data-screen="pause"] .modal-title')
+    const titleKey = isRoom ? 'pause.roomTitle' : 'pause.title'
+    title.setAttribute('data-i18n', titleKey)
+    title.textContent = this.i18n.t(titleKey)
+    const restartBtn = this.root.querySelector<HTMLElement>('[data-screen="pause"] [data-action="restart"]')
+    const switchBtn = this.root.querySelector<HTMLElement>('[data-screen="pause"] [data-action="switch-ruleset"]')
+    const quitSpan = this.root.querySelector<HTMLElement>('[data-screen="pause"] [data-action="quit"] span')
+    restartBtn?.classList.toggle('is-hidden', isRoom)
+    switchBtn?.classList.toggle('is-hidden', isRoom)
+    if (quitSpan) {
+      const quitKey = this.roomSnapshot?.status === 'playing' ? 'pause.leaveAndSurrender' : isRoom ? 'pause.leaveRoom' : 'menu.quit'
+      quitSpan.textContent = this.i18n.t(quitKey)
+    }
   }
 
   // ─── HUD ────────────────────────────────────────────────────────────────
@@ -337,20 +504,35 @@ export class Ui {
     const opp = cur === 1 ? 2 : 1
     const botTurn = isBotTurnState(match)
     const viewer = getViewerPlayer(match)
+    const isRoom = match.matchMode === 'online_room'
+    const roomWaitingJoin = isRoom && this.roomSnapshot?.status === 'waiting'
+    const roomUnavailable = isRoom && this.roomConnection !== 'connected'
+    const turnLocked = roomWaitingJoin || roomUnavailable || isWaitingForOpponentTurn(match)
 
     // Top-left: active turn, ruleset accent, resource & moves
     const card = this.q('.hud-turn-card')
     card.style.setProperty('--ruleset-accent', ruleset.accentHex)
     card.dataset.turn = String(cur)
-    const turnLabel = botTurn
-      ? this.i18n.t(cur === 1 ? 'hud.botThinkingBlack' : 'hud.botThinkingWhite')
-      : cur === 1
-        ? this.i18n.t('hud.turnBlack')
-        : this.i18n.t('hud.turnWhite')
+    let turnLabel: string
+    if (roomWaitingJoin) {
+      turnLabel = this.i18n.t('hud.turnWaitJoin')
+    } else if (isRoom) {
+      if (cur === viewer) {
+        turnLabel = this.i18n.t(cur === 1 ? 'hud.turnYourBlack' : 'hud.turnYourWhite')
+      } else {
+        turnLabel = this.i18n.t(cur === 1 ? 'hud.turnWaitBlack' : 'hud.turnWaitWhite')
+      }
+    } else if (botTurn) {
+      turnLabel = this.i18n.t(cur === 1 ? 'hud.botThinkingBlack' : 'hud.botThinkingWhite')
+    } else {
+      turnLabel = cur === 1 ? this.i18n.t('hud.turnBlack') : this.i18n.t('hud.turnWhite')
+    }
     const diffSuffix =
       match.matchMode === 'vs_bot'
         ? ` · ${this.i18n.t(`lobby.difficulty.${match.botDifficulty}`)}AI`
-        : ''
+        : isRoom && this.roomSnapshot
+          ? ` · 第 ${this.roomSnapshot.round} 局 · 你执${viewer === 1 ? '黑' : '白'}`
+          : ''
     this.set('turnLabel', turnLabel)
     this.set('rulesetTag', `${ruleset.name}${diffSuffix}`)
     this.set('moves', this.i18n.t('hud.moves', { n: match.moveCount }))
@@ -361,7 +543,43 @@ export class Ui {
 
     // Top-center: turn countdown clock & sync state
     this.set('clock', formatClock(match.turnTimeLeft))
-    this.q('.hud-clock').classList.toggle('is-low', match.turnTimeLeft <= 10 && match.phase === 'playing')
+    this.q('.hud-clock').classList.toggle('is-low', match.turnTimeLeft <= 10 && match.phase === 'playing' && !roomWaitingJoin)
+    const syncBtn = this.q<HTMLButtonElement>('.hud-sync')
+    let syncLabel = this.i18n.t('hud.syncSaved')
+    let compactLabel: string | null = null
+    if (isRoom && this.roomSnapshot) {
+      const oppSeat = this.roomSnapshot.players[viewer === 1 ? 2 : 1]
+      const code = this.roomSnapshot.code
+      syncBtn.dataset.action = 'room-status'
+      if (this.roomConnection === 'reconnecting') {
+        syncBtn.dataset.roomState = 'offline'
+        syncLabel = this.i18n.t('hud.roomSelfReconnect')
+        compactLabel = this.i18n.t('hud.roomShortReconnect')
+      } else if (this.roomSnapshot.status === 'waiting') {
+        syncBtn.dataset.roomState = 'waiting'
+        syncLabel = this.i18n.t('hud.roomPeerWaiting', { code })
+        compactLabel = this.i18n.t('hud.roomShortWaiting')
+      } else if (!oppSeat) {
+        syncBtn.dataset.roomState = 'offline'
+        syncLabel = this.i18n.t('hud.roomPeerLeft', { code })
+        compactLabel = this.i18n.t('hud.roomShortLeft')
+      } else if (oppSeat.online) {
+        syncBtn.dataset.roomState = 'online'
+        syncLabel = this.i18n.t('hud.roomPeerOnline', { code })
+        compactLabel = this.i18n.t('hud.roomShortOnline')
+      } else {
+        syncBtn.dataset.roomState = 'offline'
+        syncLabel = this.i18n.t('hud.roomPeerOffline', { code })
+        compactLabel = this.i18n.t('hud.roomShortReconnect')
+      }
+    } else {
+      syncBtn.dataset.roomState = 'local'
+      syncBtn.dataset.action = 'simulate-disconnect'
+    }
+    this.set('syncText', syncLabel)
+    this.set('syncCompactText', compactLabel ?? '')
+    syncBtn.setAttribute('aria-label', syncLabel)
+    syncBtn.title = isRoom ? syncLabel : this.i18n.t('hud.syncHint')
 
     // Top-right: camera preset label
     this.set('camLabel', this.i18n.t(`hud.cam.${camPreset}`))
@@ -420,7 +638,7 @@ export class Ui {
     undoBtn.classList.toggle('is-disabled', !undoOk)
 
     const surrenderBtn = this.q<HTMLButtonElement>('.hud-surrender-btn')
-    const surrenderOk = match.phase === 'playing'
+    const surrenderOk = match.phase === 'playing' && !roomWaitingJoin && !roomUnavailable
     surrenderBtn.disabled = !surrenderOk
     surrenderBtn.classList.toggle('is-disabled', !surrenderOk)
     if (!surrenderOk && this.surrenderConfirmArmed) this.resetSurrenderConfirm()
@@ -485,7 +703,7 @@ export class Ui {
         cd === 0 &&
         !oneSkillBlocked &&
         !(sk.effect === 'extra_move' && match.extraPlacements > 0)
-      const disabled = match.phase !== 'playing' || botTurn || !affordable
+      const disabled = match.phase !== 'playing' || turnLocked || !affordable
       const selected = activeSkillId === id && !armedMarked
       if (selected) armedMarked = true
       btn.classList.toggle('is-selected', selected)
@@ -686,7 +904,7 @@ export class Ui {
 
   /** Hearthstone-style automatic retry & match snapshot recovery demonstration overlay. */
   runReconnectSimulation(moves: number, onRestored: () => void): void {
-    if (this.reconnecting) return
+    if (this.reconnecting || this.liveReconnectActive) return
     this.reconnecting = true
     const overlay = this.q('.reconnect-overlay')
     const status = this.q('.reconnect-status')
@@ -755,7 +973,18 @@ export class Ui {
       this.selectedForbiddenMoves ? 'settings.on' : 'settings.off',
     )
     this.renderThemePills()
-    this.q('.lobby-room-code').textContent = this.i18n.t('lobby.roomCode', { code: this.previewRoomCode })
+    this.q('.lobby-room-card').classList.toggle('is-highlighted', this.selectedMode === 'online_room')
+    const nickInput = this.root.querySelector<HTMLInputElement>('.lobby-nick-input')
+    if (nickInput && !nickInput.value) {
+      const savedName = this.authView.userName || (this.save.data.playerName === 'PLAYER' ? '' : this.save.data.playerName)
+      if (savedName) nickInput.value = savedName
+    }
+    const startSpan = this.root.querySelector<HTMLElement>('[data-action="start-lobby-match"] span')
+    if (startSpan) {
+      startSpan.textContent = this.i18n.t(this.selectedMode === 'online_room' ? 'lobby.startOnline' : 'lobby.start')
+    }
+    this.renderLanBadges()
+    this.renderLobbyRoomControls()
   }
 
   private renderThemePills(): void {
@@ -883,7 +1112,9 @@ export class Ui {
     const modeSuffix =
       match.matchMode === 'vs_bot'
         ? `${this.i18n.t('lobby.mode.vs_bot')}（${this.i18n.t(`lobby.difficulty.${match.botDifficulty}`)}）`
-        : this.i18n.t('lobby.mode.local_2p')
+        : match.matchMode === 'online_room'
+          ? `${this.i18n.t('lobby.mode.online_room')}${this.roomSnapshot ? ` · 房间 ${this.roomSnapshot.code}（第 ${this.roomSnapshot.round} 局）` : ''}`
+          : this.i18n.t('lobby.mode.local_2p')
     this.q('.r-ruleset').textContent = `${ruleset.name} · ${modeSuffix}`
     this.q('.r-moves').textContent = `${match.moveCount} 手`
     this.q('.r-skills').textContent = `${totalSkills} 次`
@@ -891,11 +1122,12 @@ export class Ui {
     this.q('.r-total').textContent = fmt(match.score)
 
     const best = this.save.data.leaderboard[0]?.score ?? 0
-    this.q('.results-best').classList.toggle('is-active', !match.unranked && match.score > best && match.score > 0)
+    const eligibleScore = match.matchMode !== 'online_room' && !match.unranked && match.score > 0
+    this.q('.results-best').classList.toggle('is-active', eligibleScore && match.score > best)
     this.q('.results-unranked').classList.toggle('is-hidden', !match.unranked)
 
     const form = this.q('.results-save')
-    const qualifies = !match.unranked && match.score > 0 && insertScore(this.save.data.leaderboard, this.entry(match)).rank >= 0
+    const qualifies = eligibleScore && insertScore(this.save.data.leaderboard, this.entry(match)).rank >= 0
     form.classList.toggle('is-hidden', !qualifies)
     form.classList.remove('is-saved')
     const defaultName = this.authView.userName || (this.save.data.playerName === 'PLAYER' ? '棋手' : this.save.data.playerName)
@@ -903,7 +1135,49 @@ export class Ui {
     this.q('.results-rank').textContent = ''
     this.renderOnlineSubmitRow()
     this.translate()
+    this.renderResultsRematchControls()
     this.show('results')
+  }
+
+  private renderResultsRematchControls(): void {
+    const retryBtn = this.root.querySelector<HTMLButtonElement>('[data-screen="results"] [data-action="restart"]')
+    const retrySpan = retryBtn?.querySelector('span')
+    const switchBtn = this.root.querySelector<HTMLButtonElement>('[data-screen="results"] [data-action="switch-ruleset"]')
+    const quitSpan = this.root.querySelector('[data-screen="results"] [data-action="quit"] span')
+    if (!retryBtn || !retrySpan || !switchBtn || !quitSpan) return
+
+    const room = this.lastMatch?.matchMode === 'online_room' ? this.roomSnapshot : null
+    switchBtn.classList.toggle('is-hidden', Boolean(room))
+    quitSpan.textContent = this.i18n.t(room ? 'results.leaveRoom' : 'results.title')
+    if (!room) {
+      retryBtn.disabled = false
+      retryBtn.classList.remove('is-rematch-invited')
+      retrySpan.textContent = this.i18n.t('results.retry')
+      return
+    }
+
+    const myId = room.you.playerId
+    const oppId: PlayerId = myId === 1 ? 2 : 1
+    const mySeat = room.players[myId]
+    const oppSeat = room.players[oppId]
+
+    if (!oppSeat) {
+      retryBtn.disabled = true
+      retryBtn.classList.remove('is-rematch-invited')
+      retrySpan.textContent = this.i18n.t('results.rematchPeerLeft')
+    } else if (mySeat?.rematchRequested) {
+      retryBtn.disabled = true
+      retryBtn.classList.remove('is-rematch-invited')
+      retrySpan.textContent = this.i18n.t('results.rematchWaiting')
+    } else if (oppSeat.rematchRequested) {
+      retryBtn.disabled = this.roomConnection !== 'connected'
+      retryBtn.classList.add('is-rematch-invited')
+      retrySpan.textContent = this.i18n.t('results.rematchAccept')
+    } else {
+      retryBtn.disabled = this.roomConnection !== 'connected'
+      retryBtn.classList.remove('is-rematch-invited')
+      retrySpan.textContent = this.i18n.t('results.rematch')
+    }
   }
 
   private renderOnlineSubmitRow(): void {
@@ -938,7 +1212,7 @@ export class Ui {
   }
 
   private saveScore(): void {
-    if (!this.lastMatch || this.lastMatch.unranked || this.savedRank >= 0) return
+    if (!this.lastMatch || this.lastMatch.matchMode === 'online_room' || this.lastMatch.unranked || this.savedRank >= 0) return
     const entry = this.entry(this.lastMatch)
     const { board, rank } = insertScore(this.save.data.leaderboard, entry)
     this.save.update({ leaderboard: board, playerName: entry.name })
@@ -1150,20 +1424,81 @@ export class Ui {
         break
       case 'start-lobby-match':
         this.audio.play('ui')
+        if (this.selectedMode === 'online_room') {
+          const code = normalizeRoomCodeInput(this.root.querySelector<HTMLInputElement>('.lobby-join-input')?.value ?? '')
+          if (code) {
+            this.actions.joinOnlineRoom(code, this.readRoomNickname())
+          } else {
+            this.actions.createOnlineRoom(
+              this.selectedRuleset,
+              this.selectedRuleset === 'classic_skill' ? this.selectedForbiddenMoves : false,
+              this.readRoomNickname(),
+            )
+          }
+          break
+        }
         this.actions.startMatch(this.selectedRuleset, this.selectedMode, {
           botDifficulty: this.selectedDifficulty,
           humanSide: this.selectedHumanSide,
           forbiddenMoves: this.selectedRuleset === 'classic_skill' ? this.selectedForbiddenMoves : false,
         })
         break
+      case 'create-room':
+        this.audio.play('ui')
+        this.actions.createOnlineRoom(
+          this.selectedRuleset,
+          this.selectedRuleset === 'classic_skill' ? this.selectedForbiddenMoves : false,
+          this.readRoomNickname(),
+        )
+        break
+      case 'join-room': {
+        this.audio.play('ui')
+        const code = normalizeRoomCodeInput(this.root.querySelector<HTMLInputElement>('.lobby-join-input')?.value ?? '')
+        this.actions.joinOnlineRoom(code, this.readRoomNickname())
+        break
+      }
+      case 'copy-room-link':
+        if (this.roomSnapshot) {
+          void copyTextToClipboard(buildInviteUrl(this.roomSnapshot.code)).then(ok => {
+            this.audio.play(ok ? 'ui' : 'error')
+            this.banner(ok ? `${this.i18n.t('hud.roomCopied')} · 邀请链接` : '复制失败，请手动复制房间号')
+          })
+        }
+        break
+      case 'copy-room-code':
+        if (this.roomSnapshot) {
+          void copyTextToClipboard(this.roomSnapshot.code).then(ok => {
+            this.audio.play(ok ? 'ui' : 'error')
+            this.banner(ok ? `${this.i18n.t('hud.roomCopied')} · 房间号 ${this.roomSnapshot!.code}` : '复制失败')
+          })
+        }
+        break
+      case 'copy-room-lan':
+        if (this.roomSnapshot && this.lanInfo.urls[0]) {
+          void copyTextToClipboard(buildInviteUrl(this.roomSnapshot.code, this.lanInfo.urls[0])).then(ok => {
+            this.audio.play(ok ? 'ui' : 'error')
+            this.banner(ok ? `${this.i18n.t('hud.roomCopied')} · 局域网链接` : '复制失败')
+          })
+        }
+        break
+      case 'leave-room':
+        this.audio.play('ui')
+        this.actions.leaveOnlineRoom()
+        break
       case 'resume-snapshot': {
+        if (this.resumeKind === 'room') {
+          this.audio.play('ui')
+          this.actions.resumeOnlineRoom()
+          break
+        }
         const snap = loadActiveMatch()
         if (snap) this.actions.resumeSnapshot(snap)
         else this.refreshResumeBanner()
         break
       }
       case 'discard-snapshot':
-        clearActiveMatch()
+        if (this.resumeKind === 'room') clearRoomSession()
+        else clearActiveMatch()
         this.refreshResumeBanner()
         this.audio.play('ui')
         break
@@ -1171,14 +1506,25 @@ export class Ui {
         this.actions.resume()
         break
       case 'restart':
-        this.actions.restart()
+        if (this.roomSnapshot) this.actions.requestOnlineRematch()
+        else this.actions.restart()
         break
       case 'switch-ruleset':
+        if (this.roomSnapshot) {
+          this.audio.play('ui')
+          this.actions.leaveOnlineRoom()
+          this.push('lobby')
+          break
+        }
         this.actions.quit()
         this.push('lobby')
         break
       case 'quit':
         this.audio.play('ui')
+        if (this.roomSnapshot) {
+          this.actions.leaveOnlineRoom()
+          break
+        }
         this.actions.quit()
         break
       case 'settings':
@@ -1274,6 +1620,9 @@ export class Ui {
       case 'voice-chip':
         if (target.dataset.utterance) this.submitVoiceUtterance(target.dataset.utterance)
         break
+      case 'room-status':
+        this.banner(target.getAttribute('aria-label') ?? '')
+        break
       case 'simulate-disconnect':
         this.actions.simulateDisconnect()
         break
@@ -1343,6 +1692,12 @@ export class Ui {
 
   private onSubmit(e: Event): void {
     const form = e.target as HTMLElement
+    if (form.matches('.lobby-join-form')) {
+      e.preventDefault()
+      const code = normalizeRoomCodeInput(this.root.querySelector<HTMLInputElement>('.lobby-join-input')?.value ?? '')
+      this.actions.joinOnlineRoom(code, this.readRoomNickname())
+      return
+    }
     if (!form.matches('.voice-form')) return
     e.preventDefault()
     const input = this.q<HTMLInputElement>('.voice-input')
@@ -1482,6 +1837,8 @@ export class Ui {
       this.renderAuthChip()
     }
     if (this.screen === 'leaderboard') this.renderLeaderboard()
+    if (this.screen === 'pause') this.renderPauseRoomControls()
+    if (this.screen === 'results') this.renderResultsRematchControls()
     this.hudCache.clear()
     document.title = this.i18n.t('game.title')
   }
@@ -1574,12 +1931,12 @@ export class Ui {
     <div class="resume-banner is-hidden">
       <div class="resume-head">
         <span class="resume-dot"></span>
-        <strong data-i18n="menu.resumeTitle"></strong>
+        <strong class="resume-title-text" data-i18n="menu.resumeTitle"></strong>
       </div>
       <div class="resume-meta"></div>
       <div class="resume-actions">
-        <button data-nav type="button" class="btn btn-primary btn-small" data-action="resume-snapshot"><span data-i18n="menu.resumeAction"></span></button>
-        <button type="button" class="btn-ghost" data-action="discard-snapshot" data-i18n="menu.discardSnapshot"></button>
+        <button data-nav type="button" class="btn btn-primary btn-small" data-action="resume-snapshot"><span class="resume-action-label" data-i18n="menu.resumeAction"></span></button>
+        <button type="button" class="btn-ghost resume-discard-btn" data-action="discard-snapshot" data-i18n="menu.discardSnapshot"></button>
       </div>
     </div>
 
@@ -1620,6 +1977,7 @@ export class Ui {
         <div class="seg seg-wide" data-setting="matchMode">
           <button data-nav type="button" data-value="vs_bot" data-i18n="lobby.mode.vs_bot"></button>
           <button data-nav type="button" data-value="local_2p" data-i18n="lobby.mode.local_2p"></button>
+          <button data-nav type="button" data-value="online_room" data-i18n="lobby.mode.online_room"></button>
         </div>
         <div class="lobby-bot-options">
           <div class="lobby-mini-row">
@@ -1649,12 +2007,23 @@ export class Ui {
       <div class="lobby-room-card">
         <div class="lobby-room-head">
           <span class="lobby-room-title" data-i18n="lobby.roomHeading"></span>
-          <span class="lobby-room-code"></span>
         </div>
         <div class="lobby-room-pills">
           <span class="room-pill" data-i18n="lobby.roomLan"></span>
           <span class="room-pill" data-i18n="lobby.roomVoice"></span>
+          <span class="room-pill room-pill-lan lobby-lan-pill is-hidden"></span>
         </div>
+        <div class="lobby-room-controls">
+          <div class="lobby-room-row">
+            <input type="text" class="lobby-room-input lobby-nick-input" maxlength="16" autocomplete="off" spellcheck="false" data-i18n-placeholder="lobby.roomNickPlaceholder" />
+            <button type="button" class="btn-room-create" data-action="create-room" data-i18n="lobby.roomCreate"></button>
+          </div>
+          <form class="lobby-join-form" autocomplete="off">
+            <input type="text" class="lobby-room-input lobby-join-input" maxlength="10" autocomplete="off" spellcheck="false" data-i18n-placeholder="lobby.roomJoinPlaceholder" />
+            <button type="submit" class="btn-room-join" data-action="join-room" data-i18n="lobby.roomJoin"></button>
+          </form>
+        </div>
+        <p class="lobby-room-error is-hidden" aria-live="polite"></p>
         <p class="lobby-room-note" data-i18n="lobby.roomNote"></p>
       </div>
     </div>
@@ -1690,7 +2059,8 @@ export class Ui {
     <div class="hud-clock"><b data-slot="clock">1:00</b></div>
     <button type="button" class="hud-sync" data-action="simulate-disconnect" title="模拟断线重连恢复测试">
       <span class="hud-sync-icon">${ICON.wifi}</span>
-      <span data-i18n="hud.syncSaved"></span>
+      <span class="hud-sync-full" data-slot="syncText"></span>
+      <span class="hud-sync-compact" data-slot="syncCompactText" aria-hidden="true"></span>
     </button>
   </div>
 
@@ -1733,6 +2103,24 @@ export class Ui {
   </aside>
 
   <div class="banner"></div>
+
+  <div class="room-waiting-card" aria-hidden="true">
+    <div class="room-waiting-head">
+      <span class="resume-dot"></span>
+      <strong data-i18n="hud.roomWaitingTitle"></strong>
+    </div>
+    <div class="room-waiting-code-row">
+      <code class="room-waiting-code">------</code>
+      <button type="button" class="btn-ghost" data-action="copy-room-code" data-i18n="hud.roomCopyCode"></button>
+    </div>
+    <p class="room-waiting-sub" data-i18n="hud.roomWaitingSub"></p>
+    <div class="room-waiting-url"></div>
+    <div class="room-waiting-actions">
+      <button type="button" class="btn btn-primary btn-small" data-action="copy-room-link"><span data-i18n="hud.roomCopyLink"></span></button>
+      <button type="button" class="btn-ghost room-waiting-lan-btn is-hidden" data-action="copy-room-lan" data-i18n="hud.roomCopyLan"></button>
+      <button type="button" class="btn-ghost" data-action="leave-room" data-i18n="hud.roomLeave"></button>
+    </div>
+  </div>
 
   <aside class="battle-log-drawer" aria-hidden="true">
     <div class="battle-log-head">

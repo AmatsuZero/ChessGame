@@ -12,7 +12,11 @@ const packageManager = process.env.npm_execpath
 if (!packageManager) throw new Error('Run sharing through the package.json build script')
 // A nested npm invocation can inherit the outer pnpm user agent.
 const npm = ['npm', 'npm-cli.js', 'npm.js'].includes(basename(packageManager))
-const result = spawnSync(process.execPath, [packageManager, 'run', "manus:build-source", ...(npm ? ['--'] : []), ...process.argv.slice(2)], { stdio: 'inherit' })
+const args = ['run', 'manus:build-source', ...(npm ? ['--'] : []), ...process.argv.slice(2)]
+const isJavaScript = /\.[cm]?js$/i.test(packageManager)
+const result = isJavaScript
+  ? spawnSync(process.execPath, [packageManager, ...args], { stdio: 'inherit' })
+  : spawnSync(packageManager, args, { stdio: 'inherit' })
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status ?? 1)
 try {

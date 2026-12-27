@@ -57,7 +57,7 @@ export type VoiceCommandRequest =
   | {
       action: 'match.start'
       ruleset: RulesetId
-      matchMode?: MatchMode
+      matchMode?: Exclude<MatchMode, 'online_room'>
       botDifficulty?: BotDifficulty
       humanSide?: PlayerId
       forbiddenMoves?: boolean
