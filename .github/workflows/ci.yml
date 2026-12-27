@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-unit:
+    name: Typecheck, Unit Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Run unit tests (Vitest)
+        run: pnpm test
+
+      - name: Production build & bundle budget check
+        run: pnpm run build
+
+      - name: Upload built dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist
+          retention-days: 3
+
+  e2e-browsers:
+    name: E2E (${{ matrix.label }})
+    needs: build-and-unit
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Chromium Desktop + Mobile + Android WeChat
+            os: ubuntu-latest
+            browser: chromium
+            profile: all
+            artifact: shots-chromium
+          - label: Firefox Desktop
+            os: ubuntu-latest
+            browser: firefox
+            profile: desktop
+            artifact: shots-firefox
+          - label: WebKit (macOS Safari + iOS Safari + iOS WeChat)
+            os: macos-latest
+            browser: webkit
+            profile: all
+            artifact: shots-webkit-safari-ios
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist
+
+      - name: Install Playwright browser (${{ matrix.browser }}) on Linux
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Install Playwright browser (${{ matrix.browser }}) on macOS
+        if: runner.os == 'macOS'
+        run: pnpm exec playwright install ${{ matrix.browser }}
+
+      - name: Run Playwright E2E suite (${{ matrix.label }})
+        env:
+          SHOTS_DIR: shots
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.browser }}" = "firefox" ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node scripts/smoke.mjs --browser=firefox --profile=${{ matrix.profile }}
+          else
+            node scripts/smoke.mjs --browser=${{ matrix.browser }} --profile=${{ matrix.profile }}
+          fi
+
+      - name: Upload E2E screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: shots
+          retention-days: 7
+          if-no-files-found: warn
