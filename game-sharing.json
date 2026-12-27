@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2,
+  "title": "万象技能五子棋",
+  "description": "3D 桌面技能五子棋原型：支持经典技能五子棋、炉石法力手牌与游戏王盖牌连锁等开局规则集切换，内置本机双人/单人 AI 完整对局与本地快照重连恢复。",
+  "assets": {
+    "favicon": "assets/share/favicon.png"
+  }
+}

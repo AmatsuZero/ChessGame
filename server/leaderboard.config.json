@@ -1,0 +1,9 @@
+{
+  "identity": "account",
+  "boards": [
+    {
+      "id": "match-score-v1",
+      "rulesVersion": "v1"
+    }
+  ]
+}
